@@ -1,0 +1,400 @@
+import express from "express";
+import cors from "cors";
+import { createServer } from "http";
+import { Server } from "socket.io";
+import bcrypt from "bcryptjs";
+
+const app = express();
+app.use(cors());
+app.get("/health", (_, res) => res.json({ ok: true }));
+
+const httpServer = createServer(app);
+const io = new Server(httpServer, {
+  cors: { origin: true, credentials: true },
+});
+
+const PORT = process.env.PORT || 5176;
+
+// ===== In-memory DB =====
+/**
+ * rooms: Map<roomId, room>
+ * room = {
+ *   id, title, maxPlayers, passwordHash|null,
+ *   players: [{ id, name, score, dice, connected }],
+ *   state: "lobby"|"rolling"|"playing"|"ended",
+ *   turnIndex: number,
+ *   phase: "pick1"|"pick2"|"resolving",
+ *   picks: number[],
+ *   gridSize: number,
+ *   deck: [{ pairId, url }], // length = gridSize*gridSize
+ *   matched: Set<number>
+ * }
+ */
+const rooms = new Map();
+
+function roomSummary(room) {
+  return {
+    id: room.id,
+    title: room.title,
+    maxPlayers: room.maxPlayers,
+    playerCount: room.players.length,
+    hasPassword: !!room.passwordHash,
+    state: room.state,
+  };
+}
+
+function broadcastLobby() {
+  const list = [...rooms.values()].map(roomSummary);
+  io.emit("lobby:list", list);
+}
+
+function getPlayer(room, socketId) {
+  return room.players.find((p) => p.id === socketId);
+}
+
+function currentPlayer(room) {
+  return room.players[room.turnIndex] || null;
+}
+
+function isFull(room) {
+  return room.players.length >= room.maxPlayers;
+}
+
+function safePlayers(room) {
+  return room.players.map((p) => ({
+    id: p.id,
+    name: p.name,
+    score: p.score,
+    dice: p.dice ?? null,
+    connected: p.connected,
+  }));
+}
+
+function makeDeck({ gridSize, imageUrls }) {
+  // Need pairs = (N*N)/2
+  const totalCards = gridSize * gridSize;
+  const pairs = totalCards / 2;
+  const urls = imageUrls.slice(0, pairs);
+
+  const deck = [];
+  for (let pairId = 0; pairId < pairs; pairId++) {
+    const url = urls[pairId];
+    deck.push({ pairId, url });
+    deck.push({ pairId, url });
+  }
+  // shuffle
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+}
+
+function maskedState(room) {
+  // send minimal state (deck only revealed via events)
+  return {
+    id: room.id,
+    title: room.title,
+    maxPlayers: room.maxPlayers,
+    state: room.state,
+    gridSize: room.gridSize,
+    players: safePlayers(room),
+    turnIndex: room.turnIndex,
+    phase: room.phase,
+    matchedPairs: [...room.matched],
+    totalPairs: (room.gridSize * room.gridSize) / 2,
+  };
+}
+
+// ===== Socket.IO =====
+io.on("connection", (socket) => {
+  // initial lobby push
+  socket.emit("lobby:list", [...rooms.values()].map(roomSummary));
+
+  socket.on("lobby:create", async (payload, ack) => {
+    try {
+      const title = String(payload?.title || "").trim();
+      const name = String(payload?.name || "").trim();
+      const maxPlayers = Number(payload?.maxPlayers || 4);
+      const password = String(payload?.password || "");
+      const gridSize = Number(payload?.gridSize || 4);
+      const imageUrls = Array.isArray(payload?.imageUrls)
+        ? payload.imageUrls
+        : [];
+
+      if (!title || !name)
+        return ack?.({ ok: false, error: "Missing title/name" });
+      if (![2, 4, 6, 8, 10].includes(gridSize))
+        return ack?.({ ok: false, error: "Invalid grid" });
+      if (maxPlayers < 2 || maxPlayers > 4)
+        return ack?.({ ok: false, error: "maxPlayers must be 2-4" });
+      if (imageUrls.length < (gridSize * gridSize) / 2) {
+        return ack?.({ ok: false, error: "Not enough images for grid" });
+      }
+
+      const id = crypto.randomUUID?.() ?? String(Math.random()).slice(2);
+      const passwordHash = password ? await bcrypt.hash(password, 10) : null;
+
+      const room = {
+        id,
+        title,
+        maxPlayers,
+        passwordHash,
+        players: [],
+        state: "lobby",
+        turnIndex: 0,
+        phase: "pick1",
+        picks: [],
+        gridSize,
+        deck: [],
+        matched: new Set(),
+        imageUrls, // keep source urls for reset
+      };
+
+      rooms.set(id, room);
+
+      // auto join creator
+      room.players.push({
+        id: socket.id,
+        name,
+        score: 0,
+        dice: null,
+        connected: true,
+      });
+      socket.join(id);
+
+      broadcastLobby();
+      io.to(id).emit("room:update", maskedState(room));
+      ack?.({ ok: true, roomId: id });
+    } catch (e) {
+      ack?.({ ok: false, error: "Create failed" });
+    }
+  });
+
+  socket.on("lobby:join", async (payload, ack) => {
+    try {
+      const roomId = String(payload?.roomId || "");
+      const name = String(payload?.name || "").trim();
+      const password = String(payload?.password || "");
+
+      const room = rooms.get(roomId);
+      if (!room) return ack?.({ ok: false, error: "Room not found" });
+      if (!name) return ack?.({ ok: false, error: "Missing name" });
+      if (isFull(room)) return ack?.({ ok: false, error: "Room full" });
+
+      if (room.passwordHash) {
+        const ok = await bcrypt.compare(password, room.passwordHash);
+        if (!ok) return ack?.({ ok: false, error: "Wrong password" });
+      }
+
+      room.players.push({
+        id: socket.id,
+        name,
+        score: 0,
+        dice: null,
+        connected: true,
+      });
+      socket.join(roomId);
+
+      broadcastLobby();
+      io.to(roomId).emit("room:update", maskedState(room));
+      ack?.({ ok: true });
+    } catch (e) {
+      ack?.({ ok: false, error: "Join failed" });
+    }
+  });
+
+  socket.on("room:leave", (payload) => {
+    const roomId = String(payload?.roomId || "");
+    const room = rooms.get(roomId);
+    if (!room) return;
+
+    room.players = room.players.filter((p) => p.id !== socket.id);
+    socket.leave(roomId);
+
+    if (room.players.length === 0) {
+      rooms.delete(roomId);
+    } else {
+      // keep turnIndex valid
+      room.turnIndex = Math.min(room.turnIndex, room.players.length - 1);
+      io.to(roomId).emit("room:update", maskedState(room));
+    }
+    broadcastLobby();
+  });
+
+  socket.on("game:start", (payload, ack) => {
+    const roomId = String(payload?.roomId || "");
+    const room = rooms.get(roomId);
+    if (!room) return ack?.({ ok: false, error: "Room not found" });
+
+    // Only allow start if in lobby and at least 2 players
+    if (room.state !== "lobby")
+      return ack?.({ ok: false, error: "Not in lobby" });
+    if (room.players.length < 2)
+      return ack?.({ ok: false, error: "Need 2+ players" });
+
+    // reset
+    room.state = "rolling";
+    room.turnIndex = 0;
+    room.phase = "pick1";
+    room.picks = [];
+    room.matched = new Set();
+    room.players.forEach((p) => {
+      p.score = 0;
+      p.dice = null;
+    });
+
+    io.to(roomId).emit("room:update", maskedState(room));
+    io.to(roomId).emit("game:rolling", { players: safePlayers(room) });
+    ack?.({ ok: true });
+  });
+
+  socket.on("game:roll", (payload, ack) => {
+    const roomId = String(payload?.roomId || "");
+    const room = rooms.get(roomId);
+    if (!room) return ack?.({ ok: false, error: "Room not found" });
+    if (room.state !== "rolling")
+      return ack?.({ ok: false, error: "Not rolling" });
+
+    const player = getPlayer(room, socket.id);
+    if (!player) return ack?.({ ok: false, error: "Not in room" });
+    if (player.dice != null)
+      return ack?.({ ok: false, error: "Already rolled" });
+
+    player.dice = 1 + Math.floor(Math.random() * 6);
+
+    io.to(roomId).emit("game:diceUpdate", { players: safePlayers(room) });
+
+    const allRolled = room.players.every((p) => p.dice != null);
+    if (allRolled) {
+      // order by dice asc (low first)
+      room.players.sort((a, b) => a.dice - b.dice);
+
+      // build deck now
+      room.deck = makeDeck({
+        gridSize: room.gridSize,
+        imageUrls: room.imageUrls,
+      });
+      room.state = "playing";
+      room.turnIndex = 0;
+      room.phase = "pick1";
+      room.picks = [];
+      room.matched = new Set();
+
+      io.to(roomId).emit("game:started", {
+        state: maskedState(room),
+        order: safePlayers(room).map((p) => ({ name: p.name, dice: p.dice })),
+      });
+    }
+
+    ack?.({ ok: true });
+  });
+
+  socket.on("game:flip", (payload, ack) => {
+    const roomId = String(payload?.roomId || "");
+    const index = Number(payload?.index);
+
+    const room = rooms.get(roomId);
+    if (!room) return ack?.({ ok: false, error: "Room not found" });
+    if (room.state !== "playing")
+      return ack?.({ ok: false, error: "Not playing" });
+
+    const cur = currentPlayer(room);
+    if (!cur || cur.id !== socket.id)
+      return ack?.({ ok: false, error: "Not your turn" });
+    if (!Number.isInteger(index) || index < 0 || index >= room.deck.length) {
+      return ack?.({ ok: false, error: "Bad index" });
+    }
+    if (room.phase === "resolving")
+      return ack?.({ ok: false, error: "Resolving" });
+
+    const card = room.deck[index];
+    if (room.matched.has(card.pairId))
+      return ack?.({ ok: false, error: "Already matched" });
+    if (room.picks.includes(index))
+      return ack?.({ ok: false, error: "Already picked" });
+
+    room.picks.push(index);
+    room.phase = room.picks.length === 1 ? "pick1" : "pick2";
+
+    io.to(roomId).emit("game:reveal", { index, url: card.url });
+
+    if (room.picks.length === 2) {
+      room.phase = "resolving";
+      const [aIdx, bIdx] = room.picks;
+      const a = room.deck[aIdx];
+      const b = room.deck[bIdx];
+
+      if (a.pairId === b.pairId) {
+        room.matched.add(a.pairId);
+        cur.score += 1;
+
+        io.to(roomId).emit("game:match", {
+          indices: [aIdx, bIdx],
+          playerId: cur.id,
+          scores: safePlayers(room).map((p) => ({
+            id: p.id,
+            name: p.name,
+            score: p.score,
+          })),
+          turnIndex: room.turnIndex, // stays same
+        });
+
+        room.picks = [];
+        room.phase = "pick1";
+
+        // end?
+        const totalPairs = (room.gridSize * room.gridSize) / 2;
+        if (room.matched.size === totalPairs) {
+          room.state = "ended";
+          const leaderboard = [...room.players]
+            .sort((x, y) => y.score - x.score)
+            .map((p) => ({ name: p.name, score: p.score }));
+
+          io.to(roomId).emit("game:ended", { leaderboard });
+          broadcastLobby();
+        }
+      } else {
+        // miss => next player after delay
+        setTimeout(() => {
+          io.to(roomId).emit("game:hide", { indices: [aIdx, bIdx] });
+
+          room.picks = [];
+          room.turnIndex = (room.turnIndex + 1) % room.players.length;
+          room.phase = "pick1";
+
+          io.to(roomId).emit("game:turn", {
+            turnIndex: room.turnIndex,
+            player: safePlayers(room)[room.turnIndex],
+          });
+        }, 900);
+      }
+    }
+
+    ack?.({ ok: true });
+  });
+
+  socket.on("disconnect", () => {
+    // mark disconnected + cleanup empty rooms
+    for (const room of rooms.values()) {
+      const p = room.players.find((x) => x.id === socket.id);
+      if (!p) continue;
+
+      p.connected = false;
+      // optional: remove from room instead
+      room.players = room.players.filter((x) => x.id !== socket.id);
+
+      if (room.players.length === 0) {
+        rooms.delete(room.id);
+      } else {
+        room.turnIndex = Math.min(room.turnIndex, room.players.length - 1);
+        io.to(room.id).emit("room:update", maskedState(room));
+      }
+    }
+    broadcastLobby();
+  });
+});
+
+httpServer.listen(PORT, () => {
+  console.log(`Server listening on http://localhost:${PORT}`);
+});
