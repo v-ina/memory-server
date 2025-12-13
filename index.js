@@ -105,7 +105,39 @@ function maskedState(room) {
   };
 }
 
+function resetToLobby(room) {
+  room.state = "lobby";
+  room.phase = "lobby";
+  room.turnIndex = 0;
+  room.picks = [];
+  room.matched = new Set();
+  room.rematchReadyIds = new Set();
+  for (const p of room.players) p.dice = null;
+}
+
 // ===== Socket.IO =====
+function handlePlayerLeft(roomId, leaverId, leaverName = "누군가") {
+  const room = rooms.get(roomId);
+  if (!room) return;
+
+  room.readySet?.delete(leaverId);
+  room.rematchReadyIds?.delete(leaverId);
+  room.rematchReady?.delete?.(leaverId);
+  room.players = room.players.filter((p) => p.id !== leaverId);
+
+  if (room.players.length === 0) {
+    rooms.delete(roomId);
+    broadcastLobby();
+    return;
+  }
+  resetToLobby(room);
+
+  room.turnIndex = Math.min(room.turnIndex, room.players.length - 1);
+
+  io.to(roomId).emit("room:update", maskedState(room));
+  broadcastLobby();
+}
+
 io.on("connection", (socket) => {
   socket.emit("lobby:list", [...rooms.values()].map(roomSummary));
 
@@ -147,6 +179,8 @@ io.on("connection", (socket) => {
         matched: new Set(),
         imageUrls,
         readySet: new Set(),
+        rematchReady: new Set(),
+        rematchReadyIds: new Set(),
       };
 
       rooms.set(id, room);
@@ -205,20 +239,14 @@ io.on("connection", (socket) => {
   socket.on("room:leave", (payload) => {
     const roomId = String(payload?.roomId || "");
     const room = rooms.get(roomId);
-
     if (!room) return;
 
-    room.readySet?.delete(socket.id);
-    room.players = room.players.filter((p) => p.id !== socket.id);
+    const leaver = room.players.find((p) => p.id === socket.id);
+    const leaverName = leaver?.name || "누군가";
+
     socket.leave(roomId);
 
-    if (room.players.length === 0) {
-      rooms.delete(roomId);
-    } else {
-      room.turnIndex = Math.min(room.turnIndex, room.players.length - 1);
-      io.to(roomId).emit("room:update", maskedState(room));
-    }
-    broadcastLobby();
+    handlePlayerLeft(roomId, socket.id, leaverName);
   });
 
   socket.on("game:start", (payload, ack) => {
@@ -459,23 +487,138 @@ io.on("connection", (socket) => {
   });
 
   socket.on("disconnect", () => {
-    for (const room of rooms.values()) {
-      const p = room.players.find((x) => x.id === socket.id);
-      if (!p) continue;
+    for (const [roomId, room] of rooms.entries()) {
+      const leaver = room.players.find((p) => p.id === socket.id);
+      if (!leaver) continue;
 
-      room.readySet?.delete(socket.id);
-      p.connected = false;
-      room.players = room.players.filter((x) => x.id !== socket.id);
+      const leaverName = leaver.name || "누군가";
 
-      if (room.players.length === 0) {
-        rooms.delete(room.id);
-      } else {
-        room.turnIndex = Math.min(room.turnIndex, room.players.length - 1);
-        io.to(room.id).emit("room:update", maskedState(room));
-      }
+      handlePlayerLeft(roomId, socket.id, leaverName);
     }
-    broadcastLobby();
+  });
+
+  socket.on("game:rematchReady", (payload, ack) => {
+    const roomId = String(payload?.roomId || "");
+    const room = rooms.get(roomId);
+    if (!room) return ack?.({ ok: false, error: "Room not found" });
+
+    if (room.state !== "ended") return ack?.({ ok: false, error: "Not ended" });
+
+    const player = getPlayer(room, socket.id);
+    if (!player) return ack?.({ ok: false, error: "Not in room" });
+
+    room.rematchReady ??= new Set();
+    room.rematchReady.add(player.id);
+
+    io.to(roomId).emit("game:rematchUpdate", {
+      readyIds: Array.from(room.rematchReady),
+      total: room.players.length,
+    });
+
+    const allReady = room.players.every((p) => room.rematchReady.has(p.id));
+    if (!allReady) return ack?.({ ok: true, ready: true });
+
+    room.rematchReady.clear();
+
+    for (const p of room.players) {
+      p.score = 0;
+      p.attempts = 0;
+      p.dice = null;
+    }
+    room.picks = [];
+    room.matched = new Set();
+
+    if (room.maxPlayers === 1 || room.players.length === 1) {
+      room.deck = makeDeck({
+        gridSize: room.gridSize,
+        imageUrls: room.imageUrls,
+      });
+      room.state = "playing";
+      room.turnIndex = 0;
+      room.phase = "pick1";
+
+      io.to(roomId).emit("game:started", {
+        state: maskedState(room),
+        order: safePlayers(room).map((p) => ({
+          id: p.id,
+          name: p.name,
+          dice: p.dice,
+        })),
+      });
+      return ack?.({ ok: true, started: true });
+    }
+
+    room.state = "rolling";
+    io.to(roomId).emit("game:rolling", { players: safePlayers(room) });
+    io.to(roomId).emit("room:update", maskedState(room));
+
+    return ack?.({ ok: true, started: true });
+  });
+
+  socket.on("game:rematch", (payload, ack) => {
+    const roomId = String(payload?.roomId || "");
+    const room = rooms.get(roomId);
+    if (!room) return ack?.({ ok: false, error: "Room not found" });
+
+    if (room.state !== "ended") return ack?.({ ok: false, error: "Not ended" });
+
+    const needed = room.maxPlayers === 1 ? 1 : 2;
+
+    if (room.players.length < needed) {
+      resetToLobby(room);
+      io.to(roomId).emit("game:rematch:needMore", { needed });
+      io.to(roomId).emit("room:update", maskedState(room));
+      broadcastLobby();
+      return ack?.({ ok: true, needMore: true });
+    }
+
+    if (!room.rematchReadyIds) room.rematchReadyIds = new Set();
+    room.rematchReadyIds.add(socket.id);
+
+    const readyCount = room.rematchReadyIds.size;
+    io.to(roomId).emit("game:rematch:update", {
+      readyCount,
+      needed: room.players.length,
+      readyIds: [...room.rematchReadyIds],
+    });
+
+    const allReady = room.players.every((p) => room.rematchReadyIds.has(p.id));
+    if (!allReady) return ack?.({ ok: true });
+
+    room.rematchReadyIds = new Set();
+
+    if (room.maxPlayers === 1) {
+      room.deck = makeDeck({
+        gridSize: room.gridSize,
+        imageUrls: room.imageUrls,
+      });
+      room.state = "playing";
+      room.turnIndex = 0;
+      room.phase = "pick1";
+      room.picks = [];
+      room.matched = new Set();
+      for (const p of room.players) {
+        p.score = 0;
+        p.attempts = 0;
+        p.dice = null;
+      }
+      io.to(roomId).emit("game:started", { state: maskedState(room) });
+      return ack?.({ ok: true, started: true });
+    } else {
+      room.state = "rolling";
+      for (const p of room.players) {
+        p.score = 0;
+        p.attempts = 0;
+        p.dice = null;
+      }
+      io.to(roomId).emit("game:rolling", { players: safePlayers(room) });
+      io.to(roomId).emit("room:update", maskedState(room));
+      broadcastLobby();
+      return ack?.({ ok: true, rolling: true });
+    }
   });
 });
 
-httpServer.listen(PORT, () => {});
+httpServer.listen(PORT, () => {
+  console.log(`Server listening on port ${PORT}`);
+});
